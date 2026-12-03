@@ -1,5 +1,12 @@
-import asyncio, io, os, re, time, zipfile
-from pathlib import Path
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import time
+import zipfile
+
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -11,17 +18,27 @@ from aiogram.fsm.storage.memory import MemoryStorage
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = os.getenv("CHANNEL_USERNAME", "@fishing8886")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/fishing8886")
-GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
-GITHUB_REPOSITORY = os.environ["GITHUB_REPOSITORY"]  # owner/repo
+GITHUB_REPOSITORY = os.environ["GITHUB_REPOSITORY"]
 WORKFLOW_FILE = os.getenv("WORKFLOW_FILE", "build-apk.yml")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 DEVELOPER = "OMOR CYBER"
 API = "https://api.github.com"
+
+def _select_github_token() -> str:
+    for key in ("GITHUB_TOKEN_NEW_ON", "GITHUB_TOKEN_NEW", "GITHUB_TOKEN"):
+        val = os.environ.get(key)
+        if val and val.strip():
+            return val.strip()
+    raise RuntimeError("No GitHub token found. Set GITHUB_TOKEN_NEW_ON or GITHUB_TOKEN_NEW or GITHUB_TOKEN")
+
+GITHUB_TOKEN = _select_github_token()
+
 HEADERS = {
     "Authorization": f"Bearer {GITHUB_TOKEN}",
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
 }
+
 dp = Dispatcher(storage=MemoryStorage())
 build_lock = asyncio.Lock()
 
@@ -37,10 +54,12 @@ def join_keyboard():
     ])
 
 def home_text():
-    return ("👋 স্বাগতম OMOR CYBER APK BUILDER-এ!\n\n"
-            "HTML ফাইল থেকে Android APK তৈরি করুন।\n\n"
-            "👨‍💻 Developer: OMOR CYBER\n"
-            "📢 Channel: @fishing8886")
+    return (
+        "👋 স্বাগতম OMOR CYBER APK BUILDER-এ!\n\n"
+        "HTML ফাইল থেকে Android APK তৈরি করুন।\n\n"
+        "👨‍💻 Developer: OMOR CYBER\n"
+        "📢 Channel: @fishing8886"
+    )
 
 async def is_member(bot: Bot, user_id: int) -> bool:
     try:
@@ -49,15 +68,21 @@ async def is_member(bot: Bot, user_id: int) -> bool:
     except Exception:
         return False
 
-async def gh(session, method, url, **kwargs):
+async def gh(session: aiohttp.ClientSession, method: str, url: str, **kwargs):
     async with session.request(method, url, headers=HEADERS, **kwargs) as r:
         body = await r.text()
+        if r.status == 404:
+            raise FileNotFoundError(f"GitHub resource not found (404): {url}")
+        if r.status == 403:
+            raise PermissionError(f"GitHub permission denied (403): {body[:300]}")
         if r.status >= 300:
             raise RuntimeError(f"GitHub API error {r.status}: {body[:500]}")
         if not body:
             return None
-        try: return json.loads(body)
-        except Exception: return body
+        try:
+            return json.loads(body)
+        except Exception:
+            return body
 
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext, bot: Bot):
@@ -133,7 +158,7 @@ async def receive_version(message: Message, state: FSMContext, bot: Bot):
         except Exception as e:
             await message.answer(f"❌ Build ব্যর্থ হয়েছে।\nকারণ: {str(e)[:700]}\n\nআবার /start দিয়ে চেষ্টা করুন।")
 
-def safe_filename(s):
+def safe_filename(s: str) -> str:
     s = re.sub(r"[^A-Za-z0-9_-]+", "-", s).strip("-")
     return (s or "app")[:35]
 
@@ -142,44 +167,64 @@ async def build_apk(html: bytes, app_name: str, version: str, user_id: int, stat
     base = f"{API}/repos/{owner}/{repo}"
     path = f"uploads/{user_id}/index.html"
     async with aiohttp.ClientSession() as session:
-        # Get current file SHA if this user has built before
         sha = None
         try:
             existing = await gh(session, "GET", f"{base}/contents/{path}?ref={GITHUB_BRANCH}")
-            sha = existing.get("sha") if isinstance(existing, dict) else None
-        except Exception:
+            if isinstance(existing, dict):
+                sha = existing.get("sha")
+        except FileNotFoundError:
             pass
-        import base64
-        payload = {"message": f"Upload HTML for Telegram user {user_id}",
-                   "content": base64.b64encode(html).decode(), "branch": GITHUB_BRANCH}
-        if sha: payload["sha"] = sha
-        await gh(session, "PUT", f"{base}/contents/{path}", json=payload)
-
+        except PermissionError as e:
+            raise RuntimeError(f"GitHub permission error while checking existing HTML: {e}") from e
+        payload = {
+            "message": f"Upload HTML for Telegram user {user_id}",
+            "content": base64.b64encode(html).decode(),
+            "branch": GITHUB_BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+        try:
+            await gh(session, "PUT", f"{base}/contents/{path}", json=payload)
+        except PermissionError as e:
+            raise RuntimeError(f"GitHub permission denied while uploading HTML. Check token scopes (contents:write). {e}") from e
         vparts = [int(x) for x in version.split(".")]
-        vparts += [0] * (3-len(vparts))
-        version_code = max(1, vparts[0]*10000 + vparts[1]*100 + vparts[2])
-        inputs = {"user_id": str(user_id), "app_name": app_name, "version_name": version,
-                  "version_code": str(version_code)}
+        vparts += [0] * (3 - len(vparts))
+        version_code = max(1, vparts[0] * 10000 + vparts[1] * 100 + vparts[2])
+        inputs = {
+            "user_id": str(user_id),
+            "app_name": app_name,
+            "version_name": version,
+            "version_code": str(version_code),
+        }
         started = int(time.time())
-        await gh(session, "POST", f"{base}/actions/workflows/{WORKFLOW_FILE}/dispatches",
-                 json={"ref": GITHUB_BRANCH, "inputs": inputs})
+        try:
+            await gh(session, "POST", f"{base}/actions/workflows/{WORKFLOW_FILE}/dispatches",
+                     json={"ref": GITHUB_BRANCH, "inputs": inputs})
+        except FileNotFoundError:
+            raise RuntimeError(f"Workflow file '{WORKFLOW_FILE}' not found. Make sure .github/workflows/build-apk.yml exists.")
+        except PermissionError as e:
+            raise RuntimeError(f"GitHub permission denied for workflow_dispatch. Token needs actions:write. {e}") from e
         await status.edit_text("🏗️ GitHub Actions-এ APK Build চলছে...")
         run = None
         for _ in range(90):
             await asyncio.sleep(10)
-            runs = await gh(session, "GET", f"{base}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=10")
+            try:
+                runs = await gh(session, "GET", f"{base}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=15")
+            except Exception:
+                continue
             candidates = [r for r in runs.get("workflow_runs", [])
                           if r.get("event") == "workflow_dispatch"
-                          and int(time.time()) - started < 1000
-                          and r.get("created_at", "") >= time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started-5))]
+                          and int(time.time()) - started < 1200
+                          and r.get("created_at", "") >= time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started - 10))]
             if candidates:
+                candidates.sort(key=lambda x: x.get("created_at", ""), reverse=True)
                 run = candidates[0]
                 if run["status"] == "completed":
                     break
         if not run:
             raise RuntimeError("Build run পাওয়া যায়নি। GitHub Actions enabled আছে কি না দেখুন।")
         if run["conclusion"] != "success":
-            raise RuntimeError(f"GitHub build failed. Logs: {run.get('html_url','')}")
+            raise RuntimeError(f"GitHub build failed (conclusion={run.get('conclusion')}). Logs: {run.get('html_url', '')}")
         artifacts = await gh(session, "GET", f"{base}/actions/runs/{run['id']}/artifacts")
         items = [a for a in artifacts.get("artifacts", []) if a.get("name") == "apk-output" and not a.get("expired")]
         if not items:
@@ -190,7 +235,8 @@ async def build_apk(html: bytes, app_name: str, version: str, user_id: int, stat
             archive = await r.read()
         with zipfile.ZipFile(io.BytesIO(archive)) as z:
             apk_names = [n for n in z.namelist() if n.endswith(".apk")]
-            if not apk_names: raise RuntimeError("Artifact-এর মধ্যে APK নেই।")
+            if not apk_names:
+                raise RuntimeError("Artifact-এর মধ্যে APK নেই।")
             return z.read(apk_names[0])
 
 @dp.message(Command("cancel"))
