@@ -1,0 +1,77 @@
+name: Build HTML to APK
+run-name: APK build - user ${{ inputs.user_id }} - ${{ inputs.app_name }}
+on:
+  workflow_dispatch:
+    inputs:
+      user_id:
+        description: Telegram user ID
+        required: true
+        type: string
+      app_name:
+        description: Android app display name
+        required: true
+        type: string
+      version_name:
+        description: App version
+        required: true
+        type: string
+      version_code:
+        description: Android version code
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android packages
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare HTML and app label
+        env:
+          USER_ID: ${{ inputs.user_id }}
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          mkdir -p app/src/main/assets app/src/main/res/values
+          cp "uploads/${USER_ID}/index.html" app/src/main/assets/index.html
+          python3 - <<'PY'
+          import os, xml.sax.saxutils
+          name = xml.sax.saxutils.escape(os.environ["APP_NAME"])
+          with open("app/src/main/res/values/strings.xml","w") as f:
+              f.write(f'<resources><string name="app_name">{name}</string></resources>')
+          PY
+
+      - name: Build APK
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: gradle --no-daemon assembleDebug -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-output
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 1

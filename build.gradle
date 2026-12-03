@@ -1,0 +1,14 @@
+plugins {
+    id 'com.android.application'
+}
+android {
+    namespace 'com.omorcyber.htmlbuilder'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.omorcyber.htmlbuilder'
+        minSdk 23
+        targetSdk 28
+        versionCode (project.findProperty('versionCode') ?: '1').toString().toInteger()
+        versionName (project.findProperty('versionName') ?: '1.0').toString()
+    }
+}
